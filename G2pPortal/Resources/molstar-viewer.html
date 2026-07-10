@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; background: #0a0e1a; overflow: hidden; font-family: -apple-system, system-ui, sans-serif; }
+    #viewer { width: 100%; height: 100%; position: absolute; top: 0; left: 0; }
+    #status {
+      position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      color: #8a94a8; font-size: 14px; text-align: center; z-index: 100;
+      padding: 20px; max-width: 80%;
+    }
+    #status.hidden { display: none; }
+    .spinner {
+      width: 32px; height: 32px; margin: 0 auto 12px;
+      border: 3px solid #1a2133; border-top-color: #6366f1;
+      border-radius: 50%; animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .error { color: #ef4444; }
+  </style>
+</head>
+<body>
+  <div id="viewer"></div>
+  <div id="status"><div class="spinner"></div>Loading 3D viewer...</div>
+
+  <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
+  <script>
+    var glviewer = null;
+    var currentId = null;
+
+    function msg(name, data) {
+      try {
+        window.webkit.messageHandlers[name].postMessage(data);
+      } catch(e) {}
+    }
+
+    function setStatus(text, isError) {
+      var el = document.getElementById('status');
+      el.className = isError ? 'error' : '';
+      el.innerHTML = isError ? text : '<div class="spinner"></div>' + text;
+      el.style.display = 'block';
+    }
+
+    function hideStatus() {
+      document.getElementById('status').style.display = 'none';
+    }
+
+    function initViewer() {
+      if (typeof $3Dmol === 'undefined') {
+        setStatus('Failed to load 3Dmol.js. Check internet connection.', true);
+        msg('molLoaded', {status: 'error', message: '3Dmol.js not loaded'});
+        return false;
+      }
+      if (!glviewer) {
+        var element = document.getElementById('viewer');
+        glviewer = $3Dmol.createViewer(element, {
+          backgroundColor: '#0a0e1a',
+          antialias: true,
+          cartoonQuality: 8
+        });
+      }
+      return true;
+    }
+
+    function loadProtein(uniprotId) {
+      if (!initViewer()) return;
+
+      var baseId = uniprotId.split('-')[0];
+      if (baseId === currentId) return;
+      currentId = baseId;
+
+      setStatus('Fetching AlphaFold structure for ' + baseId + '...');
+      glviewer.clear();
+
+      // AlphaFold DB is now on v6; fallback to v4 if v6 not found
+      var versions = ['v6', 'v4', 'v3', 'v2'];
+
+      function tryVersion(idx) {
+        if (idx >= versions.length) {
+          throw new Error('Structure not found for ' + baseId + ' (tried all versions)');
+        }
+        var url = 'https://alphafold.ebi.ac.uk/files/AF-' + baseId + '-F1-model_' + versions[idx] + '.cif';
+        return fetch(url).then(function(resp) {
+          if (resp.ok) return resp.text();
+          if (idx + 1 < versions.length) return tryVersion(idx + 1);
+          throw new Error('HTTP ' + resp.status + ' - structure not found for ' + baseId);
+        });
+      }
+
+      tryVersion(0)
+        .then(function(data) {
+          glviewer.addModel(data, 'cif');
+          glviewer.setStyle({}, {cartoon: {colorscheme: 'spectral'}});
+          enableResidueClicks();
+          glviewer.zoomTo();
+          glviewer.render();
+          hideStatus();
+          msg('molLoaded', {status: 'ok'});
+        })
+        .catch(function(err) {
+          setStatus('Error: ' + err.message, true);
+          msg('molLoaded', {status: 'error', message: err.message});
+        });
+    }
+
+    function colorByPLDDT() {
+      if (!glviewer) return;
+      glviewer.setStyle({}, {cartoon: {
+        colorfunc: function(atom) {
+          var b = atom.b;
+          if (b >= 90) return '#6366f1';
+          if (b >= 70) return '#10b981';
+          if (b >= 50) return '#f59e0b';
+          return '#ef4444';
+        }
+      }});
+      glviewer.render();
+    }
+
+    function setPLDDTBands(bands) {
+      if (!glviewer) return;
+      var ranges = {veryHigh: [], confident: [], low: [], veryLow: []};
+      var atoms = glviewer.selectedAtoms({});
+      var seen = {};
+      for (var i = 0; i < atoms.length; i++) {
+        var a = atoms[i];
+        if (a.resi == null || seen[a.resi]) continue;
+        seen[a.resi] = true;
+        var b = a.b;
+        if (b >= 90) ranges.veryHigh.push(a.resi);
+        else if (b >= 70) ranges.confident.push(a.resi);
+        else if (b >= 50) ranges.low.push(a.resi);
+        else ranges.veryLow.push(a.resi);
+      }
+      glviewer.setStyle({}, {});
+      if (bands.veryHigh && ranges.veryHigh.length) {
+        glviewer.setStyle({resi: ranges.veryHigh}, {cartoon: {color: '#6366f1'}});
+      }
+      if (bands.confident && ranges.confident.length) {
+        glviewer.setStyle({resi: ranges.confident}, {cartoon: {color: '#10b981'}});
+      }
+      if (bands.low && ranges.low.length) {
+        glviewer.setStyle({resi: ranges.low}, {cartoon: {color: '#f59e0b'}});
+      }
+      if (bands.veryLow && ranges.veryLow.length) {
+        glviewer.setStyle({resi: ranges.veryLow}, {cartoon: {color: '#ef4444'}});
+      }
+      glviewer.render();
+    }
+
+    function colorByChain() {
+      if (!glviewer) return;
+      glviewer.setStyle({}, {cartoon: {colorscheme: 'chain'}});
+      glviewer.render();
+    }
+
+    function colorByRainbow() {
+      if (!glviewer) return;
+      glviewer.setStyle({}, {cartoon: {colorscheme: 'spectral'}});
+      glviewer.render();
+    }
+
+    function resetView() {
+      if (!glviewer) return;
+      glviewer.zoomTo();
+      glviewer.render();
+    }
+
+    function highlightResidues(residueIds) {
+      if (!glviewer) return;
+      glviewer.setStyle({}, {cartoon: {colorscheme: 'spectral', opacity: 0.5}});
+      glviewer.setStyle({resi: residueIds}, {cartoon: {color: '#ec4899'}, sphere: {radius: 0.5, color: '#ec4899'}});
+      glviewer.render();
+    }
+
+    function enableResidueClicks() {
+      if (!glviewer) return;
+      glviewer.setClickable({}, true, function(atom) {
+        if (!atom || atom.resi == null) return;
+        glviewer.removeAllShapes();
+        glviewer.addSphere({
+          center: {x: atom.x, y: atom.y, z: atom.z},
+          radius: 1.6,
+          color: '#ec4899',
+          opacity: 0.85
+        });
+        glviewer.render();
+        msg('residueClick', {
+          resi: atom.resi,
+          resn: atom.resn || '',
+          chain: atom.chain || ''
+        });
+      });
+      glviewer.setHoverable({}, true,
+        function(atom, viewer) {
+          if (!atom.label) {
+            atom.label = viewer.addLabel(
+              (atom.resn || '') + ' ' + atom.resi,
+              {position: atom, backgroundColor: '#1a2133', backgroundOpacity: 0.9, fontColor: '#e6e9f0', fontSize: 12, borderThickness: 0}
+            );
+            viewer.render();
+          }
+        },
+        function(atom, viewer) {
+          if (atom.label) { viewer.removeLabel(atom.label); delete atom.label; viewer.render(); }
+        }
+      );
+    }
+
+    function focusResidue(resi) {
+      if (!glviewer) return;
+      glviewer.removeAllShapes();
+      var atoms = glviewer.selectedAtoms({resi: resi});
+      if (atoms && atoms.length) {
+        var c = atoms[Math.floor(atoms.length / 2)];
+        glviewer.addSphere({center: {x: c.x, y: c.y, z: c.z}, radius: 1.6, color: '#ec4899', opacity: 0.85});
+        glviewer.zoomTo({resi: resi}, 600);
+      }
+      glviewer.render();
+    }
+
+    function clearResidueHighlight() {
+      if (!glviewer) return;
+      glviewer.removeAllShapes();
+      glviewer.render();
+    }
+
+    function loadPDB(pdbId) {
+      if (!initViewer()) return;
+      var id = (pdbId || '').toLowerCase().trim();
+      if (!id) return;
+      currentId = 'PDB:' + id;
+      setStatus('Fetching PDB ' + id.toUpperCase() + '...');
+      glviewer.clear();
+      var url = 'https://files.rcsb.org/download/' + id + '.pdb';
+      fetch(url)
+        .then(function(resp) {
+          if (!resp.ok) throw new Error('HTTP ' + resp.status + ' - PDB ' + id.toUpperCase() + ' not found');
+          return resp.text();
+        })
+        .then(function(data) {
+          glviewer.addModel(data, 'pdb');
+          glviewer.setStyle({}, {cartoon: {colorscheme: 'spectral'}});
+          enableResidueClicks();
+          glviewer.zoomTo();
+          glviewer.render();
+          hideStatus();
+          msg('molLoaded', {status: 'ok'});
+        })
+        .catch(function(err) {
+          setStatus('Error: ' + err.message, true);
+          msg('molLoaded', {status: 'error', message: err.message});
+        });
+    }
+
+    // Signal ready once loaded
+    if (typeof $3Dmol !== 'undefined') {
+      msg('molReady', 'ready');
+      setStatus('Viewer ready. Waiting for protein...', false);
+    } else {
+      setStatus('Failed to load 3D library. Check internet.', true);
+    }
+
+    window.loadProtein = loadProtein;
+    window.resetView = resetView;
+    window.colorByPLDDT = colorByPLDDT;
+    window.setPLDDTBands = setPLDDTBands;
+    window.colorByChain = colorByChain;
+    window.colorByRainbow = colorByRainbow;
+    window.highlightResidues = highlightResidues;
+    window.focusResidue = focusResidue;
+    window.clearResidueHighlight = clearResidueHighlight;
+    window.loadPDB = loadPDB;
+  </script>
+</body>
+</html>
